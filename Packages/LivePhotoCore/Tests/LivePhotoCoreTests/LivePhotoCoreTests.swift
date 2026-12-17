@@ -229,6 +229,46 @@ struct LivePhotoCoreTests {
         """
         let parsed = AppUpdateParser.parseSHA256Checksum(from: manifest, expectedFileName: "LivePhotoStudio-macOS-arm64.dmg")
         #expect(parsed == expectedHash)
+        #expect(AppUpdateParser.parseSHA256Checksum(from: manifest, expectedFileName: "missing-file.dmg") == nil)
+        #expect(AppUpdateParser.parseSHA256Checksum(from: "\(expectedHash)\n", expectedFileName: "LivePhotoStudio-macOS-arm64.dmg") == expectedHash)
         #expect(AppUpdateParser.parseSHA256Checksum(from: "not-a-valid-hash file.dmg") == nil)
+    }
+
+    @Test("AppUpdateParser enforces HTTPS trusted GitHub URLs and valid repository slugs")
+    func updateSecurityValidation() throws {
+        #expect(AppUpdateParser.isTrustedGitHubURL(URL(string: "https://github.com/richhnvr/rich-inc-livephoto-studio")!))
+        #expect(AppUpdateParser.isTrustedGitHubURL(URL(string: "https://api.github.com/repos/richhnvr/rich-inc-livephoto-studio/releases/latest")!))
+        #expect(AppUpdateParser.isTrustedGitHubURL(URL(string: "https://release-assets.githubusercontent.com/test/file.dmg")!))
+        #expect(!AppUpdateParser.isTrustedGitHubURL(URL(string: "http://github.com/richhnvr/rich-inc-livephoto-studio")!))
+        #expect(!AppUpdateParser.isTrustedGitHubURL(URL(string: "https://evil-github.com/fake.dmg")!))
+        #expect(!AppUpdateParser.isTrustedGitHubURL(URL(string: "https://githubusercontent.com/fake.dmg")!))
+
+        #expect(AppUpdateParser.isValidRepositorySlug("richhnvr/rich-inc-livephoto-studio"))
+        #expect(!AppUpdateParser.isValidRepositorySlug("richhnvr/repo/extra"))
+        #expect(!AppUpdateParser.isValidRepositorySlug("../etc"))
+        #expect(!AppUpdateParser.isValidRepositorySlug("owner/repo?foo=bar"))
+
+        // Untrusted asset URLs are dropped during release parsing
+        let untrustedAssetJSON = """
+        {
+          "tag_name": "v2.5.1",
+          "html_url": "https://github.com/richhnvr/rich-inc-livephoto-studio/releases/tag/v2.5.1",
+          "assets": [
+            {
+              "name": "LivePhotoStudio-macOS-arm64.dmg",
+              "browser_download_url": "https://evil.example/LivePhotoStudio-macOS-arm64.dmg",
+              "size": 1024
+            },
+            {
+              "name": "LivePhotoStudio-macOS-arm64.dmg.sha256",
+              "browser_download_url": "http://github.com/richhnvr/rich-inc-livephoto-studio/releases/download/v2.5.1/LivePhotoStudio-macOS-arm64.dmg.sha256",
+              "size": 98
+            }
+          ]
+        }
+        """
+        let parsedUntrusted = try AppUpdateParser.parseGitHubRelease(data: Data(untrustedAssetJSON.utf8))
+        #expect(parsedUntrusted.dmgAsset == nil)
+        #expect(parsedUntrusted.sha256Asset == nil)
     }
 }

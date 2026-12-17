@@ -28,14 +28,46 @@ enum AppUpdateState: Equatable {
     }
 }
 
+private final class TrustedGitHubRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        if let targetURL = request.url, AppUpdateParser.isTrustedGitHubURL(targetURL) {
+            completionHandler(request)
+        } else {
+            completionHandler(nil)
+        }
+    }
+}
+
 private final class UpdateDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    private let destinationDirectory: URL
     private let onProgress: @Sendable (Double) -> Void
     private let lock = NSLock()
     private var continuation: CheckedContinuation<URL, Error>?
     private var completedTempURL: URL?
 
-    init(onProgress: @escaping @Sendable (Double) -> Void) {
+    init(destinationDirectory: URL, onProgress: @escaping @Sendable (Double) -> Void) {
+        self.destinationDirectory = destinationDirectory
         self.onProgress = onProgress
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        if let targetURL = request.url, AppUpdateParser.isTrustedGitHubURL(targetURL) {
+            completionHandler(request)
+        } else {
+            completionHandler(nil)
+        }
     }
 
     func waitForCompletion(task: URLSessionDownloadTask) async throws -> URL {
@@ -68,8 +100,8 @@ private final class UpdateDownloadDelegate: NSObject, URLSessionDownloadDelegate
         downloadTask: URLSessionDownloadTask,
         didFinishDownloadingTo location: URL
     ) {
-        // Move downloaded file out of URLSession's ephemeral location before returning
-        let dest = FileManager.default.temporaryDirectory
+        // Move downloaded file into private 0700 working directory before returning
+        let dest = destinationDirectory
             .appendingPathComponent("LPS_Update_\(UUID().uuidString.prefix(8)).dmg")
         do {
             try? FileManager.default.removeItem(at: dest)
@@ -135,13 +167,24 @@ final class AppUpdateManager: ObservableObject {
         self.currentVersion = (info?["CFBundleShortVersionString"] as? String) ?? "2.4.0"
         self.buildNumber = (info?["CFBundleVersion"] as? String) ?? "6"
 
-        if let envRepo = ProcessInfo.processInfo.environment["LIVEPHOTO_UPDATE_REPO"], !envRepo.isEmpty {
+        #if DEBUG
+        if let envRepo = ProcessInfo.processInfo.environment["LIVEPHOTO_UPDATE_REPO"],
+           AppUpdateParser.isValidRepositorySlug(envRepo) {
             self.repositorySlug = envRepo
-        } else if let plistRepo = info?["LPSGitHubRepository"] as? String, !plistRepo.isEmpty {
+        } else if let plistRepo = info?["LPSGitHubRepository"] as? String,
+                  AppUpdateParser.isValidRepositorySlug(plistRepo) {
             self.repositorySlug = plistRepo
         } else {
             self.repositorySlug = "richhnvr/rich-inc-livephoto-studio"
         }
+        #else
+        if let plistRepo = info?["LPSGitHubRepository"] as? String,
+           AppUpdateParser.isValidRepositorySlug(plistRepo) {
+            self.repositorySlug = plistRepo
+        } else {
+            self.repositorySlug = "richhnvr/rich-inc-livephoto-studio"
+        }
+        #endif
 
         self.autoCheckEnabled = UserDefaults.standard.bool(forKey: Self.kAutoCheckUpdates)
     }
@@ -167,7 +210,9 @@ final class AppUpdateManager: ObservableObject {
 
         activeTask = Task { [weak self] in
             guard let self else { return }
-            guard let url = URL(string: apiURLString) else {
+            guard AppUpdateParser.isValidRepositorySlug(slug),
+                  let url = URL(string: apiURLString),
+                  AppUpdateParser.isTrustedGitHubURL(url) else {
                 self.state = .failed("Ungültige Update-URL konfiguriert.")
                 return
             }
@@ -176,8 +221,12 @@ final class AppUpdateManager: ObservableObject {
             req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
             req.setValue("LivePhotoStudio/\(current)", forHTTPHeaderField: "User-Agent")
 
+            let redirectDelegate = TrustedGitHubRedirectDelegate()
+            let apiSession = URLSession(configuration: .ephemeral, delegate: redirectDelegate, delegateQueue: nil)
+            defer { apiSession.finishTasksAndInvalidate() }
+
             do {
-                let (data, response) = try await URLSession.shared.data(for: req)
+                let (data, response) = try await apiSession.data(for: req)
                 try Task.checkCancellation()
 
                 if let http = response as? HTTPURLResponse {
@@ -239,16 +288,40 @@ final class AppUpdateManager: ObservableObject {
         state = .downloading(progress: 0.02, status: "Lade \(dmgAsset.name)…")
 
         let expectedBundleID = Bundle.main.bundleIdentifier ?? "com.richard.LivePhotoStudio"
+        let expectedAppName = "LivePhoto Studio.app"
         let currentBundleURL = Bundle.main.bundleURL
 
         activeTask = Task { [weak self] in
             guard let self else { return }
-            var downloadedDMG: URL? = nil
+            var workDir: URL? = nil
             var mountPoint: String? = nil
 
             do {
-                // 1. Download DMG with progress
-                let delegate = UpdateDownloadDelegate { [weak self] fraction in
+                // Fail-closed: require trusted HTTPS GitHub URLs and mandatory SHA-256 asset
+                guard AppUpdateParser.isTrustedGitHubURL(dmgAsset.downloadURL) else {
+                    throw NSError(domain: "AppUpdateManager", code: -10, userInfo: [
+                        NSLocalizedDescriptionKey: "Sicherheitsprüfung fehlgeschlagen: Nicht vertrauenswürdige Download-URL."
+                    ])
+                }
+                guard let shaAsset = release.sha256Asset,
+                      AppUpdateParser.isTrustedGitHubURL(shaAsset.downloadURL) else {
+                    throw NSError(domain: "AppUpdateManager", code: -11, userInfo: [
+                        NSLocalizedDescriptionKey: "Sicherheitsprüfung fehlgeschlagen: Release enthält keine verifizierbare SHA-256-Prüfsumme."
+                    ])
+                }
+
+                // Private 0700 working directory for download, staging, and update script
+                let privateDir = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("LPS_Update_\(UUID().uuidString)", isDirectory: true)
+                try FileManager.default.createDirectory(
+                    at: privateDir,
+                    withIntermediateDirectories: true,
+                    attributes: [.posixPermissions: 0o700]
+                )
+                workDir = privateDir
+
+                // 1. Download DMG with progress & strict GitHub redirect validation
+                let delegate = UpdateDownloadDelegate(destinationDirectory: privateDir) { [weak self] fraction in
                     Task { @MainActor [weak self] in
                         guard let self else { return }
                         let pct = Int((fraction * 100).rounded())
@@ -262,36 +335,42 @@ final class AppUpdateManager: ObservableObject {
                 dmgReq.setValue("LivePhotoStudio/\(self.currentVersion)", forHTTPHeaderField: "User-Agent")
                 let dlTask = session.downloadTask(with: dmgReq)
                 let dmgURL = try await delegate.waitForCompletion(task: dlTask)
-                downloadedDMG = dmgURL
                 try Task.checkCancellation()
 
-                // 2. Verify SHA-256 if checksum asset is present
-                if let shaAsset = release.sha256Asset {
-                    self.state = .installing(status: "Verifiziere SHA-256-Prüfsumme…")
-                    var shaReq = URLRequest(url: shaAsset.downloadURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
-                    shaReq.setValue("LivePhotoStudio/\(self.currentVersion)", forHTTPHeaderField: "User-Agent")
-                    let (shaData, _) = try await URLSession.shared.data(for: shaReq)
-                    guard let shaText = String(data: shaData, encoding: .utf8),
-                          let expectedHash = AppUpdateParser.parseSHA256Checksum(from: shaText, expectedFileName: dmgAsset.name) else {
-                        throw NSError(domain: "AppUpdateManager", code: -2, userInfo: [
-                            NSLocalizedDescriptionKey: "SHA-256-Prüfsumme im Release konnte nicht gelesen werden."
-                        ])
-                    }
+                // 2. Mandatory SHA-256 verification (fail-closed)
+                self.state = .installing(status: "Verifiziere SHA-256-Prüfsumme…")
+                var shaReq = URLRequest(url: shaAsset.downloadURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+                shaReq.setValue("LivePhotoStudio/\(self.currentVersion)", forHTTPHeaderField: "User-Agent")
+                let shaRedirectDelegate = TrustedGitHubRedirectDelegate()
+                let shaSession = URLSession(configuration: .ephemeral, delegate: shaRedirectDelegate, delegateQueue: nil)
+                defer { shaSession.finishTasksAndInvalidate() }
 
-                    let actualHash = try await Task.detached(priority: .userInitiated) {
-                        try Self.sha256Hex(of: dmgURL)
-                    }.value
+                let (shaData, shaResponse) = try await shaSession.data(for: shaReq)
+                guard let shaHTTP = shaResponse as? HTTPURLResponse, shaHTTP.statusCode == 200 else {
+                    throw NSError(domain: "AppUpdateManager", code: -12, userInfo: [
+                        NSLocalizedDescriptionKey: "SHA-256-Prüfsumme konnte nicht von GitHub geladen werden."
+                    ])
+                }
+                guard let shaText = String(data: shaData, encoding: .utf8),
+                      let expectedHash = AppUpdateParser.parseSHA256Checksum(from: shaText, expectedFileName: dmgAsset.name) else {
+                    throw NSError(domain: "AppUpdateManager", code: -2, userInfo: [
+                        NSLocalizedDescriptionKey: "SHA-256-Prüfsumme im Release konnte nicht gelesen werden."
+                    ])
+                }
 
-                    guard actualHash.caseInsensitiveCompare(expectedHash) == .orderedSame else {
-                        throw NSError(domain: "AppUpdateManager", code: -3, userInfo: [
-                            NSLocalizedDescriptionKey: "Sicherheitsprüfung fehlgeschlagen: SHA-256-Prüfsumme stimmt nicht überein."
-                        ])
-                    }
+                let actualHash = try await Task.detached(priority: .userInitiated) {
+                    try Self.sha256Hex(of: dmgURL)
+                }.value
+
+                guard actualHash.caseInsensitiveCompare(expectedHash) == .orderedSame else {
+                    throw NSError(domain: "AppUpdateManager", code: -3, userInfo: [
+                        NSLocalizedDescriptionKey: "Sicherheitsprüfung fehlgeschlagen: SHA-256-Prüfsumme stimmt nicht überein."
+                    ])
                 }
 
                 try Task.checkCancellation()
 
-                // 3. Mount DMG read-only, validate bundle ID & signature, stage new .app
+                // 3. Mount DMG read-only, validate exact app name, bundle ID & signature, stage into 0700 dir
                 self.state = .installing(status: "Öffne Update-Abbild & prüfe Signatur…")
                 let stagedResult = try await Task.detached(priority: .userInitiated) { () -> (stagedApp: URL, stagingRoot: URL, mountedVolume: String) in
                     let volumePath = try Self.attachDMGReadOnly(at: dmgURL)
@@ -299,42 +378,47 @@ final class AppUpdateManager: ObservableObject {
                         let volumeURL = URL(fileURLWithPath: volumePath, isDirectory: true)
                         let items = try FileManager.default.contentsOfDirectory(
                             at: volumeURL,
-                            includingPropertiesForKeys: [.isDirectoryKey],
+                            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
                             options: [.skipsHiddenFiles]
                         )
-                        guard let appInDMG = items.first(where: { $0.pathExtension.lowercased() == "app" }) else {
+                        guard let appInDMG = items.first(where: { $0.lastPathComponent == expectedAppName }) else {
                             throw NSError(domain: "AppUpdateManager", code: -4, userInfo: [
-                                NSLocalizedDescriptionKey: "Im Update-Abbild wurde keine .app-Datei gefunden."
+                                NSLocalizedDescriptionKey: "Im Update-Abbild wurde keine gültige \(expectedAppName) gefunden."
                             ])
                         }
 
-                        // Validate CFBundleIdentifier matches
+                        // Reject symlinked app bundles inside DMG
+                        let resValues = try appInDMG.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey])
+                        guard resValues.isSymbolicLink != true, resValues.isDirectory == true else {
+                            throw NSError(domain: "AppUpdateManager", code: -13, userInfo: [
+                                NSLocalizedDescriptionKey: "Ungültige App-Struktur im Update-Abbild."
+                            ])
+                        }
+
+                        // Validate CFBundleIdentifier strictly (fail-closed)
                         let plistURL = appInDMG.appendingPathComponent("Contents/Info.plist")
-                        if let plistData = try? Data(contentsOf: plistURL),
-                           let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
-                           let newBundleID = plist["CFBundleIdentifier"] as? String,
-                           newBundleID != expectedBundleID {
+                        guard let plistData = try? Data(contentsOf: plistURL),
+                              let plist = try? PropertyListSerialization.propertyList(from: plistData, format: nil) as? [String: Any],
+                              let newBundleID = plist["CFBundleIdentifier"] as? String,
+                              newBundleID == expectedBundleID else {
                             throw NSError(domain: "AppUpdateManager", code: -5, userInfo: [
-                                NSLocalizedDescriptionKey: "Bundle-ID stimmt nicht überein (\(newBundleID))."
+                                NSLocalizedDescriptionKey: "Sicherheitsprüfung fehlgeschlagen: Bundle-ID fehlt oder stimmt nicht überein."
                             ])
                         }
 
-                        // Verify code signature integrity
-                        let sigOK = Self.verifyCodeSignature(of: appInDMG)
+                        // Copy into private 0700 staging directory before verifying signature (prevents DMG TOCTOU)
+                        let stagedApp = privateDir.appendingPathComponent(expectedAppName, isDirectory: true)
+                        try FileManager.default.copyItem(at: appInDMG, to: stagedApp)
+
+                        // Verify code signature integrity on staged copy
+                        let sigOK = Self.verifyCodeSignature(of: stagedApp)
                         guard sigOK else {
                             throw NSError(domain: "AppUpdateManager", code: -6, userInfo: [
                                 NSLocalizedDescriptionKey: "Signaturprüfung der neuen App-Version fehlgeschlagen."
                             ])
                         }
 
-                        // Copy into a temporary staging directory before detaching DMG
-                        let stagingRoot = FileManager.default.temporaryDirectory
-                            .appendingPathComponent("LPS_UpdateStage_\(UUID().uuidString.prefix(8))", isDirectory: true)
-                        try FileManager.default.createDirectory(at: stagingRoot, withIntermediateDirectories: true)
-                        let stagedApp = stagingRoot.appendingPathComponent(appInDMG.lastPathComponent, isDirectory: true)
-                        try FileManager.default.copyItem(at: appInDMG, to: stagedApp)
-
-                        return (stagedApp, stagingRoot, volumePath)
+                        return (stagedApp, privateDir, volumePath)
                     } catch {
                         Self.detachDMG(at: volumePath)
                         throw error
@@ -345,7 +429,6 @@ final class AppUpdateManager: ObservableObject {
                 Self.detachDMG(at: stagedResult.mountedVolume)
                 mountPoint = nil
                 try? FileManager.default.removeItem(at: dmgURL)
-                downloadedDMG = nil
 
                 // 4. Determine target .app path & launch atomic replacement helper
                 self.state = .installing(status: "Installiere Update & starte LivePhoto Studio neu…")
@@ -357,17 +440,18 @@ final class AppUpdateManager: ObservableObject {
                     targetApp: targetAppURL,
                     currentPID: ProcessInfo.processInfo.processIdentifier
                 )
+                workDir = nil // Ownership transferred to replacement script for cleanup
 
                 DiagnosticsLogger.shared.info("Update-Helfer gestartet für \(release.tagName) -> \(targetAppURL.path)")
                 try? await Task.sleep(nanoseconds: 250_000_000)
                 NSApp.terminate(nil)
             } catch is CancellationError {
                 if let mp = mountPoint { Self.detachDMG(at: mp) }
-                if let dmg = downloadedDMG { try? FileManager.default.removeItem(at: dmg) }
+                if let dir = workDir { try? FileManager.default.removeItem(at: dir) }
                 self.state = .available(release)
             } catch {
                 if let mp = mountPoint { Self.detachDMG(at: mp) }
-                if let dmg = downloadedDMG { try? FileManager.default.removeItem(at: dmg) }
+                if let dir = workDir { try? FileManager.default.removeItem(at: dir) }
                 self.state = .failed(error.localizedDescription)
             }
         }
@@ -466,12 +550,6 @@ final class AppUpdateManager: ObservableObject {
         PARENT=\(shellQuote(parentDir))
         BACKUP=\(shellQuote(backupPath))
 
-        i=0
-        while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 60 ]; do
-          sleep 0.25
-          i=$((i + 1))
-        done
-
         swap_direct() {
           rm -rf "$BACKUP"
           if [ -e "$TARGET" ]; then
@@ -487,10 +565,25 @@ final class AppUpdateManager: ObservableObject {
           fi
         }
 
+        if [ "${1:-}" = "--swap-only" ]; then
+          swap_direct
+          exit 0
+        fi
+
+        i=0
+        while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 60 ]; do
+          sleep 0.25
+          i=$((i + 1))
+        done
+
         if [ -w "$PARENT" ]; then
           swap_direct
         else
-          /usr/bin/osascript -e "do shell script \\"rm -rf '$BACKUP' && ([ ! -e '$TARGET' ] || mv '$TARGET' '$BACKUP') && mv '$STAGED' '$TARGET' && rm -rf '$BACKUP'\\" with administrator privileges"
+          /usr/bin/osascript \
+            -e 'on run argv' \
+            -e 'do shell script (quoted form of item 1 of argv) & " --swap-only" with administrator privileges' \
+            -e 'end run' \
+            "$0"
         fi
 
         /usr/bin/open -n "$TARGET"
@@ -498,7 +591,7 @@ final class AppUpdateManager: ObservableObject {
         """
 
         try script.write(to: scriptURL, atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: scriptURL.path)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptURL.path)
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/sh")

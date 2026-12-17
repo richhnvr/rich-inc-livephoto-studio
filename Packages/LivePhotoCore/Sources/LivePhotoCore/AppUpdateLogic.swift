@@ -148,6 +148,32 @@ public enum AppUpdateParser {
         let assets: [RawGitHubAsset]?
     }
 
+    /// Validates that a URL uses HTTPS and points strictly to a trusted GitHub host.
+    public static func isTrustedGitHubURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
+            return false
+        }
+        return host == "github.com"
+            || host == "api.github.com"
+            || (host.hasSuffix(".githubusercontent.com") && host.count > ".githubusercontent.com".count)
+    }
+
+    /// Validates a `owner/repo` slug against path traversal or query injection.
+    public static func isValidRepositorySlug(_ slug: String) -> Bool {
+        let parts = slug.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2 else { return false }
+        let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+        for part in parts {
+            guard !part.isEmpty, part != ".", part != ".." else { return false }
+            if part.unicodeScalars.contains(where: { !allowed.contains($0) }) {
+                return false
+            }
+        }
+        return true
+    }
+
     public static func isUpdateAvailable(currentVersion: String, remoteVersion: String) -> Bool {
         guard let current = AppSemanticVersion(parsing: currentVersion),
               let remote = AppSemanticVersion(parsing: remoteVersion) else {
@@ -167,12 +193,12 @@ public enum AppUpdateParser {
         guard let version = AppSemanticVersion(parsing: raw.tag_name) else {
             throw AppUpdateParseError.invalidVersion(raw.tag_name)
         }
-        guard let htmlURL = URL(string: raw.html_url) else {
+        guard let htmlURL = URL(string: raw.html_url), isTrustedGitHubURL(htmlURL) else {
             throw AppUpdateParseError.missingReleaseURL
         }
 
         let assets: [AppReleaseAsset] = (raw.assets ?? []).compactMap { a in
-            guard let u = URL(string: a.browser_download_url) else { return nil }
+            guard let u = URL(string: a.browser_download_url), isTrustedGitHubURL(u) else { return nil }
             return AppReleaseAsset(name: a.name, downloadURL: u, size: a.size ?? 0)
         }
 
@@ -210,7 +236,8 @@ public enum AppUpdateParser {
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty && !$0.hasPrefix("#") }
 
-        var fallbackHash: String? = nil
+        var bareHash: String? = nil
+        var firstHash: String? = nil
         let targetBase = expectedFileName.map { URL(fileURLWithPath: $0).lastPathComponent.lowercased() }
 
         for line in lines {
@@ -219,8 +246,11 @@ public enum AppUpdateParser {
             let hashCandidate = String(first).lowercased()
             guard isValidSHA256Hex(hashCandidate) else { continue }
 
-            if fallbackHash == nil {
-                fallbackHash = hashCandidate
+            if firstHash == nil {
+                firstHash = hashCandidate
+            }
+            if tokens.count == 1 && bareHash == nil {
+                bareHash = hashCandidate
             }
 
             if let targetBase, tokens.count >= 2 {
@@ -234,7 +264,7 @@ public enum AppUpdateParser {
                 return hashCandidate
             }
         }
-        return fallbackHash
+        return targetBase == nil ? firstHash : bareHash
     }
 
     private static func isValidSHA256Hex(_ value: String) -> Bool {
