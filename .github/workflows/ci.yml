@@ -1,0 +1,44 @@
+name: LivePhoto Studio CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  macos-test-and-build:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install numpy scipy pillow
+
+      - name: Run Swift Testing (LivePhotoCoreTests)
+        run: |
+          swift test --enable-swift-testing --disable-xctest
+
+      - name: Run Python AI Pipeline Tests
+        run: |
+          python3 -m unittest discover -s ai/tests -v
+
+      - name: Build macOS Direct Pro App
+        run: |
+          COPY_TO_DESKTOP=0 bash scripts/build_macos.sh
+
+      - name: Verify Bundle Signature & Frames Self-Test
+        run: |
+          codesign --verify --deep --strict "build/LivePhoto Studio.app"
+          TMP_DIR="$(mktemp -d)"
+          mkdir -p "$TMP_DIR/frames"
+          python3 -c "from PIL import Image; Image.new('RGB',(320,480),(220,90,40)).save('$TMP_DIR/frames/01.png'); Image.new('RGB',(480,320),(40,140,220)).save('$TMP_DIR/frames/02.png')"
+          "build/LivePhoto Studio.app/Contents/MacOS/LivePhotoStudio" --self-test-frames "$TMP_DIR/frames" "$TMP_DIR/out.pvt"

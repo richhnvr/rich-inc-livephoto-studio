@@ -1,0 +1,125 @@
+name: Release macOS App (Trusted Open Source)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v2.4.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build-and-release:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python test dependencies
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install numpy scipy pillow
+
+      - name: Build, Test & Package macOS DMG
+        env:
+          DEVELOPER_ID_CERTIFICATE_P12: ${{ secrets.DEVELOPER_ID_CERTIFICATE_P12 }}
+          DEVELOPER_ID_CERTIFICATE_PASSWORD: ${{ secrets.DEVELOPER_ID_CERTIFICATE_PASSWORD }}
+          DEVELOPER_ID_APP: ${{ secrets.DEVELOPER_ID_APP }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${DEVELOPER_ID_CERTIFICATE_P12:-}" ] && [ -n "${DEVELOPER_ID_APP:-}" ] && [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_SPECIFIC_PASSWORD:-}" ]; then
+            echo "SIGNING_MODE=notarized" >> "$GITHUB_ENV"
+            KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+            KEYCHAIN_PW="$(uuidgen)"
+            CERT_PATH="$RUNNER_TEMP/dev_id.p12"
+
+            echo "$DEVELOPER_ID_CERTIFICATE_P12" | base64 --decode > "$CERT_PATH"
+            security create-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" -P "$DEVELOPER_ID_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security list-keychain -d user -s "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PW" "$KEYCHAIN_PATH"
+
+            xcrun notarytool store-credentials "ci-notary" \
+              --apple-id "$APPLE_ID" \
+              --team-id "$APPLE_TEAM_ID" \
+              --password "$APPLE_APP_SPECIFIC_PASSWORD" \
+              --keychain "$KEYCHAIN_PATH"
+
+            NOTARY_KEYCHAIN_PROFILE="ci-notary" bash scripts/release_macos.sh
+            rm -f "$CERT_PATH"
+          else
+            echo "SIGNING_MODE=adhoc" >> "$GITHUB_ENV"
+            echo "No Apple Developer ID secrets configured — building verifiable ad-hoc release."
+            bash scripts/release_macos.sh --dry-run
+          fi
+
+      - name: Attest Build Provenance (Supply-Chain Trust)
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            build/LivePhotoStudio-macOS-arm64.dmg
+            build/LivePhotoStudio-*-macOS-arm64.dmg
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" apps/macos/Resources/Info.plist)"
+          SHA_VALUE="$(awk '{print $1}' build/LivePhotoStudio-macOS-arm64.dmg.sha256)"
+
+          if [ "$SIGNING_MODE" = "notarized" ]; then
+            TRUST_NOTE="Signiert mit Apple Developer ID & von Apple notarisiert (Gatekeeper-verifiziert)."
+          else
+            TRUST_NOTE="Ad-hoc signiertes Open-Source-Build (transparent über GitHub Actions gebaut & mit Build-Provenance-Attestation versehen). Beim ersten Start ggf. über *Systemeinstellungen → Datenschutz & Sicherheit → Dennoch öffnen* freigeben."
+          fi
+
+          cat > "$RUNNER_TEMP/release_notes.md" <<EOF
+          ## LivePhoto Studio ${VERSION} (macOS Apple Silicon)
+
+          ${TRUST_NOTE}
+
+          - **Plattform:** macOS 14+ (Apple Silicon / arm64)
+          - **Lizenz:** MIT (Rich inc.)
+          - **SHA-256 (\`LivePhotoStudio-macOS-arm64.dmg\`):** \`${SHA_VALUE}\`
+
+          ### Integrität prüfen
+          \`\`\`bash
+          shasum -a 256 -c LivePhotoStudio-macOS-arm64.dmg.sha256
+          gh attestation verify LivePhotoStudio-macOS-arm64.dmg --repo ${{ github.repository }}
+          \`\`\`
+          EOF
+
+          gh release create "$RELEASE_TAG" \
+            build/LivePhotoStudio-macOS-arm64.dmg \
+            build/LivePhotoStudio-macOS-arm64.dmg.sha256 \
+            "build/LivePhotoStudio-${VERSION}-macOS-arm64.dmg" \
+            "build/LivePhotoStudio-${VERSION}-macOS-arm64.dmg.sha256" \
+            --title "LivePhoto Studio ${VERSION}" \
+            --notes-file "$RUNNER_TEMP/release_notes.md" \
+            --verify-tag || \
+          gh release upload "$RELEASE_TAG" \
+            build/LivePhotoStudio-macOS-arm64.dmg \
+            build/LivePhotoStudio-macOS-arm64.dmg.sha256 \
+            "build/LivePhotoStudio-${VERSION}-macOS-arm64.dmg" \
+            "build/LivePhotoStudio-${VERSION}-macOS-arm64.dmg.sha256" \
+            --clobber

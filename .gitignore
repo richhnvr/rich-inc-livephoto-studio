@@ -1,0 +1,17 @@
+build/
+.build/
+.DS_Store
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+*.dmg
+*.sha256
+*.dSYM/
+ai/.venv
+ai/tools/rife/rife-ncnn-vulkan
+ai/tools/rife/rife-v4.26/
+__pycache__/
+*.pyc
+*.pyo
+.swiftpm/
+apps/macos/Resources/AppIcon.iconset/
