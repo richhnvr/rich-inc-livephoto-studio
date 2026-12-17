@@ -20,8 +20,22 @@ import stem_splitter  # noqa: E402
 
 class PipelineUnitTests(unittest.TestCase):
     def test_check_environment_returns_zero(self):
-        self.assertEqual(ai_pipeline.check_environment(), 0)
-        self.assertEqual(stem_splitter.check_environment(), 0)
+        ai_buf = io.StringIO()
+        with redirect_stdout(ai_buf):
+            ai_code = ai_pipeline.check_environment()
+        ai_payload = json.loads(ai_buf.getvalue().strip())
+        self.assertTrue(ai_payload["numpy"])
+        self.assertTrue(ai_payload["scipy"])
+        self.assertTrue(ai_payload["pillow"])
+        self.assertEqual(ai_code, 0 if ai_payload["ready"] else 1)
+
+        stem_buf = io.StringIO()
+        with redirect_stdout(stem_buf):
+            stem_code = stem_splitter.check_environment()
+        stem_payload = json.loads(stem_buf.getvalue().strip())
+        self.assertTrue(stem_payload["numpy"])
+        self.assertTrue(stem_payload["scipy"])
+        self.assertEqual(stem_code, 0 if stem_payload["ready"] else 1)
 
     def test_compute_target_frame_count_downsamples_without_doubling(self):
         # 3.0s at 30fps must produce 90 frames, even if input had 180 frames at 60fps

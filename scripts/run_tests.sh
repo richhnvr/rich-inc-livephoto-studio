@@ -28,8 +28,12 @@ fi
 
 APP_BIN="$ROOT/build/LivePhoto Studio.app/Contents/MacOS/LivePhotoStudio"
 if [ -x "$APP_BIN" ]; then
-  echo "=== 3. Running Clean-PATH App AI Self-Check ==="
-  env -i HOME="$HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" LIVEPHOTO_STUDIO_ROOT="$ROOT" "$APP_BIN" --self-test-ai-check
+  if { [ -x "$ROOT/build/LivePhoto Studio.app/Contents/Resources/rife/rife-ncnn-vulkan" ] || [ -x "$ROOT/ai/tools/rife/rife-ncnn-vulkan" ]; } && command -v ffmpeg >/dev/null 2>&1; then
+    echo "=== 3. Running Clean-PATH App AI Self-Check ==="
+    env -i HOME="$HOME" PATH="/usr/bin:/bin:/usr/sbin:/sbin" LIVEPHOTO_STUDIO_ROOT="$ROOT" "$APP_BIN" --self-test-ai-check
+  else
+    echo "=== 3. Skipping Clean-PATH App AI Self-Check (optional ffmpeg/rife runtime not present) ==="
+  fi
 
   echo "=== 4. Running Frames Live Photo Export Self-Test ==="
   TMP_DIR="$(mktemp -d /tmp/lps_test_XXXXXX)"
