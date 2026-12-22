@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 public struct AppSemanticVersion: Comparable, Equatable, Hashable, Sendable, CustomStringConvertible {
@@ -82,6 +83,90 @@ public struct AppReleaseAsset: Equatable, Sendable {
     }
 }
 
+public struct AppSignedUpdateManifest: Codable, Equatable, Sendable {
+    public let schemaVersion: Int
+    public let version: String
+    public let tag: String
+    public let dmgFilename: String
+    public let dmgSHA256: String
+    public let dmgSize: Int64
+    public let minMacOSVersion: String
+    public let publishedAt: String
+    public let keyID: String
+
+    enum CodingKeys: String, CodingKey {
+        case schemaVersion = "schema_version"
+        case version
+        case tag
+        case dmgFilename = "dmg_filename"
+        case dmgSHA256 = "dmg_sha256"
+        case dmgSize = "dmg_size"
+        case minMacOSVersion = "min_macos_version"
+        case publishedAt = "published_at"
+        case keyID = "key_id"
+    }
+
+    public init(
+        schemaVersion: Int,
+        version: String,
+        tag: String,
+        dmgFilename: String,
+        dmgSHA256: String,
+        dmgSize: Int64,
+        minMacOSVersion: String,
+        publishedAt: String,
+        keyID: String
+    ) {
+        self.schemaVersion = schemaVersion
+        self.version = version
+        self.tag = tag
+        self.dmgFilename = dmgFilename
+        self.dmgSHA256 = dmgSHA256
+        self.dmgSize = dmgSize
+        self.minMacOSVersion = minMacOSVersion
+        self.publishedAt = publishedAt
+        self.keyID = keyID
+    }
+}
+
+public enum AppUpdateSignatureError: Error, LocalizedError, Equatable, Sendable {
+    case invalidManifestJSON
+    case unsupportedSchema(Int)
+    case unknownKeyID(String)
+    case invalidSignatureEncoding
+    case invalidSignature
+    case tagMismatch(expected: String, actual: String)
+    case downgradeBlocked(current: String, manifest: String)
+    case dmgFilenameMismatch(expected: String, actual: String)
+    case dmgSizeMismatch(expected: Int64, actual: Int64)
+    case dmgSHA256Mismatch
+
+    public var errorDescription: String? {
+        switch self {
+        case .invalidManifestJSON:
+            return "Signiertes Update-Manifest konnte nicht gelesen werden."
+        case .unsupportedSchema(let v):
+            return "Nicht unterstützte Update-Manifest-Version (\(v))."
+        case .unknownKeyID(let id):
+            return "Unbekannter Signaturschlüssel (\(id)) – Update abgelehnt."
+        case .invalidSignatureEncoding:
+            return "Ed25519-Signaturdatei ist ungültig kodiert."
+        case .invalidSignature:
+            return "Kryptografische Ed25519-Signaturprüfung fehlgeschlagen – Update abgelehnt."
+        case .tagMismatch(let expected, let actual):
+            return "Release-Tag stimmt nicht mit signiertem Manifest überein (\(actual) ≠ \(expected))."
+        case .downgradeBlocked(let current, let manifest):
+            return "Downgrade blockiert: Signierte Version \(manifest) ist nicht neuer als \(current)."
+        case .dmgFilenameMismatch(let expected, let actual):
+            return "DMG-Dateiname stimmt nicht mit signiertem Manifest überein (\(actual) ≠ \(expected))."
+        case .dmgSizeMismatch(let expected, let actual):
+            return "DMG-Dateigröße stimmt nicht mit signiertem Manifest überein (\(actual) ≠ \(expected))."
+        case .dmgSHA256Mismatch:
+            return "DMG-Prüfsumme stimmt nicht mit signiertem Manifest überein."
+        }
+    }
+}
+
 public struct AppReleaseInfo: Equatable, Sendable {
     public let tagName: String
     public let version: AppSemanticVersion
@@ -90,6 +175,8 @@ public struct AppReleaseInfo: Equatable, Sendable {
     public let htmlURL: URL
     public let dmgAsset: AppReleaseAsset?
     public let sha256Asset: AppReleaseAsset?
+    public let manifestAsset: AppReleaseAsset?
+    public let manifestSignatureAsset: AppReleaseAsset?
     public let publishedAt: String?
 
     public init(
@@ -100,6 +187,8 @@ public struct AppReleaseInfo: Equatable, Sendable {
         htmlURL: URL,
         dmgAsset: AppReleaseAsset?,
         sha256Asset: AppReleaseAsset?,
+        manifestAsset: AppReleaseAsset? = nil,
+        manifestSignatureAsset: AppReleaseAsset? = nil,
         publishedAt: String?
     ) {
         self.tagName = tagName
@@ -109,6 +198,8 @@ public struct AppReleaseInfo: Equatable, Sendable {
         self.htmlURL = htmlURL
         self.dmgAsset = dmgAsset
         self.sha256Asset = sha256Asset
+        self.manifestAsset = manifestAsset
+        self.manifestSignatureAsset = manifestSignatureAsset
         self.publishedAt = publishedAt
     }
 }
@@ -146,6 +237,79 @@ public enum AppUpdateParser {
         let draft: Bool?
         let prerelease: Bool?
         let assets: [RawGitHubAsset]?
+    }
+
+    /// Pinned Ed25519 release-signing public keys (raw 32-byte base64, offline private keys).
+    /// Includes an offline backup key to enable safe key rotation without breaking updates.
+    public static let trustedSigningPublicKeys: [String: String] = [
+        "2026-main": "krqzddjvVGxp5n5jKt3pySOgTo2akyaa1OQ0Kr0LYyc=",
+        "2026-backup": "llDEPoGRxSGkv/QZ4PuKilPajTTiwAd1bb8WWTsmaE4=",
+    ]
+
+    /// Verifies a signed `release-manifest.json` against pinned Ed25519 public keys,
+    /// enforces anti-downgrade and release tag binding (and optionally DMG size & SHA-256).
+    public static func verifySignedManifest(
+        manifestData: Data,
+        signatureText: String,
+        expectedTag: String,
+        currentVersion: String,
+        expectedDMGName: String,
+        actualDMGSHA256: String? = nil,
+        actualDMGSize: Int64? = nil,
+        trustedKeys: [String: String] = trustedSigningPublicKeys
+    ) throws -> AppSignedUpdateManifest {
+        let sigTrimmed = signatureText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let sigData = Data(base64Encoded: sigTrimmed), sigData.count == 64 else {
+            throw AppUpdateSignatureError.invalidSignatureEncoding
+        }
+
+        let manifest: AppSignedUpdateManifest
+        do {
+            manifest = try JSONDecoder().decode(AppSignedUpdateManifest.self, from: manifestData)
+        } catch {
+            throw AppUpdateSignatureError.invalidManifestJSON
+        }
+
+        guard manifest.schemaVersion == 1 else {
+            throw AppUpdateSignatureError.unsupportedSchema(manifest.schemaVersion)
+        }
+
+        guard let pubB64 = trustedKeys[manifest.keyID],
+              let pubData = Data(base64Encoded: pubB64),
+              let pubKey = try? Curve25519.Signing.PublicKey(rawRepresentation: pubData) else {
+            throw AppUpdateSignatureError.unknownKeyID(manifest.keyID)
+        }
+
+        guard pubKey.isValidSignature(sigData, for: manifestData) else {
+            throw AppUpdateSignatureError.invalidSignature
+        }
+
+        guard manifest.tag == expectedTag else {
+            throw AppUpdateSignatureError.tagMismatch(expected: expectedTag, actual: manifest.tag)
+        }
+
+        guard isUpdateAvailable(currentVersion: currentVersion, remoteVersion: manifest.version) else {
+            throw AppUpdateSignatureError.downgradeBlocked(current: currentVersion, manifest: manifest.version)
+        }
+
+        guard manifest.dmgFilename == expectedDMGName else {
+            throw AppUpdateSignatureError.dmgFilenameMismatch(expected: expectedDMGName, actual: manifest.dmgFilename)
+        }
+
+        guard isValidSHA256Hex(manifest.dmgSHA256.lowercased()), manifest.dmgSize > 0 else {
+            throw AppUpdateSignatureError.invalidManifestJSON
+        }
+
+        if let actualSize = actualDMGSize, manifest.dmgSize != actualSize {
+            throw AppUpdateSignatureError.dmgSizeMismatch(expected: manifest.dmgSize, actual: actualSize)
+        }
+
+        if let actualHash = actualDMGSHA256,
+           manifest.dmgSHA256.caseInsensitiveCompare(actualHash) != .orderedSame {
+            throw AppUpdateSignatureError.dmgSHA256Mismatch
+        }
+
+        return manifest
     }
 
     /// Validates that a URL uses HTTPS and points strictly to a trusted GitHub host.
@@ -216,6 +380,9 @@ public enum AppUpdateParser {
             shaAsset = assets.first(where: { $0.name.lowercased().hasSuffix(".sha256") })
         }
 
+        let manifestAsset = assets.first(where: { $0.name.lowercased() == "release-manifest.json" })
+        let manifestSigAsset = assets.first(where: { $0.name.lowercased() == "release-manifest.json.sig" })
+
         let cleanTitle = (raw.name?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? raw.tag_name
         return AppReleaseInfo(
             tagName: raw.tag_name,
@@ -225,6 +392,8 @@ public enum AppUpdateParser {
             htmlURL: htmlURL,
             dmgAsset: preferredDMG,
             sha256Asset: shaAsset,
+            manifestAsset: manifestAsset,
+            manifestSignatureAsset: manifestSigAsset,
             publishedAt: raw.published_at
         )
     }

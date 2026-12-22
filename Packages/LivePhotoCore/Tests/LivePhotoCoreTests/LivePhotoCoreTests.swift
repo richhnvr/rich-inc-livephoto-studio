@@ -1,5 +1,6 @@
 import CoreGraphics
 import CoreImage
+import CryptoKit
 import Foundation
 import Testing
 @testable import LivePhotoCore
@@ -270,5 +271,141 @@ struct LivePhotoCoreTests {
         let parsedUntrusted = try AppUpdateParser.parseGitHubRelease(data: Data(untrustedAssetJSON.utf8))
         #expect(parsedUntrusted.dmgAsset == nil)
         #expect(parsedUntrusted.sha256Asset == nil)
+    }
+
+    @Test("AppUpdateParser enforces fail-closed Ed25519 manifest signature, key rotation, and anti-downgrade")
+    func ed25519ManifestVerification() throws {
+        // Generate ephemeral test keypair + backup keypair (never touches real signing keys)
+        let mainPriv = Curve25519.Signing.PrivateKey()
+        let backupPriv = Curve25519.Signing.PrivateKey()
+        let roguePriv = Curve25519.Signing.PrivateKey()
+        let testKeys: [String: String] = [
+            "test-main": mainPriv.publicKey.rawRepresentation.base64EncodedString(),
+            "test-backup": backupPriv.publicKey.rawRepresentation.base64EncodedString(),
+        ]
+
+        let validHash = String(repeating: "ab12cd34", count: 8)
+        let manifest = AppSignedUpdateManifest(
+            schemaVersion: 1,
+            version: "2.5.0",
+            tag: "v2.5.0",
+            dmgFilename: "LivePhotoStudio-macOS-arm64.dmg",
+            dmgSHA256: validHash,
+            dmgSize: 5_281_229,
+            minMacOSVersion: "14.0",
+            publishedAt: "2026-12-22T00:00:00Z",
+            keyID: "test-main"
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        let manifestData = try encoder.encode(manifest)
+        let validSig = try mainPriv.signature(for: manifestData).base64EncodedString()
+
+        // 1. Valid signature + matching metadata + newer version passes
+        let verified = try AppUpdateParser.verifySignedManifest(
+            manifestData: manifestData,
+            signatureText: validSig,
+            expectedTag: "v2.5.0",
+            currentVersion: "2.4.0",
+            expectedDMGName: "LivePhotoStudio-macOS-arm64.dmg",
+            actualDMGSHA256: validHash,
+            actualDMGSize: 5_281_229,
+            trustedKeys: testKeys
+        )
+        #expect(verified == manifest)
+
+        // 2. Key rotation with backup key passes
+        let backupManifest = AppSignedUpdateManifest(
+            schemaVersion: 1,
+            version: "2.6.0",
+            tag: "v2.6.0",
+            dmgFilename: "LivePhotoStudio-macOS-arm64.dmg",
+            dmgSHA256: validHash,
+            dmgSize: 5_281_229,
+            minMacOSVersion: "14.0",
+            publishedAt: "2026-12-22T00:00:00Z",
+            keyID: "test-backup"
+        )
+        let backupData = try encoder.encode(backupManifest)
+        let backupSig = try backupPriv.signature(for: backupData).base64EncodedString()
+        let verifiedBackup = try AppUpdateParser.verifySignedManifest(
+            manifestData: backupData,
+            signatureText: backupSig,
+            expectedTag: "v2.6.0",
+            currentVersion: "2.5.0",
+            expectedDMGName: "LivePhotoStudio-macOS-arm64.dmg",
+            trustedKeys: testKeys
+        )
+        #expect(verifiedBackup.keyID == "test-backup")
+
+        // 3. Tampered manifest fails
+        var tamperedData = manifestData
+        tamperedData.append(0x20)
+        #expect(throws: AppUpdateSignatureError.invalidSignature) {
+            try AppUpdateParser.verifySignedManifest(
+                manifestData: tamperedData,
+                signatureText: validSig,
+                expectedTag: "v2.5.0",
+                currentVersion: "2.4.0",
+                expectedDMGName: "LivePhotoStudio-macOS-arm64.dmg",
+                trustedKeys: testKeys
+            )
+        }
+
+        // 4. Rogue key signature fails
+        let rogueSig = try roguePriv.signature(for: manifestData).base64EncodedString()
+        #expect(throws: AppUpdateSignatureError.invalidSignature) {
+            try AppUpdateParser.verifySignedManifest(
+                manifestData: manifestData,
+                signatureText: rogueSig,
+                expectedTag: "v2.5.0",
+                currentVersion: "2.4.0",
+                expectedDMGName: "LivePhotoStudio-macOS-arm64.dmg",
+                trustedKeys: testKeys
+            )
+        }
+
+        // 5. Downgrade / equal version fails even with valid signature
+        #expect(throws: AppUpdateSignatureError.downgradeBlocked(current: "2.5.0", manifest: "2.5.0")) {
+            try AppUpdateParser.verifySignedManifest(
+                manifestData: manifestData,
+                signatureText: validSig,
+                expectedTag: "v2.5.0",
+                currentVersion: "2.5.0",
+                expectedDMGName: "LivePhotoStudio-macOS-arm64.dmg",
+                trustedKeys: testKeys
+            )
+        }
+
+        // 6. Tag mismatch & DMG hash/size mismatch fail
+        #expect(throws: AppUpdateSignatureError.tagMismatch(expected: "v2.9.0", actual: "v2.5.0")) {
+            try AppUpdateParser.verifySignedManifest(
+                manifestData: manifestData,
+                signatureText: validSig,
+                expectedTag: "v2.9.0",
+                currentVersion: "2.4.0",
+                expectedDMGName: "LivePhotoStudio-macOS-arm64.dmg",
+                trustedKeys: testKeys
+            )
+        }
+        #expect(throws: AppUpdateSignatureError.dmgSHA256Mismatch) {
+            try AppUpdateParser.verifySignedManifest(
+                manifestData: manifestData,
+                signatureText: validSig,
+                expectedTag: "v2.5.0",
+                currentVersion: "2.4.0",
+                expectedDMGName: "LivePhotoStudio-macOS-arm64.dmg",
+                actualDMGSHA256: String(repeating: "0", count: 64),
+                actualDMGSize: 5_281_229,
+                trustedKeys: testKeys
+            )
+        }
+
+        // 7. Embedded production public keys decode cleanly as valid 32-byte Ed25519 keys
+        #expect(AppUpdateParser.trustedSigningPublicKeys.count == 2)
+        for (_, pubB64) in AppUpdateParser.trustedSigningPublicKeys {
+            let pubData = try #require(Data(base64Encoded: pubB64))
+            _ = try Curve25519.Signing.PublicKey(rawRepresentation: pubData)
+        }
     }
 }

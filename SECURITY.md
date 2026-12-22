@@ -20,7 +20,11 @@ Jedes offizielle Release von **LivePhoto Studio** wird transparent über GitHub 
 
 ## Integrierte Updates
 
-Der integrierte Update-Mechanismus (`Nach Updates suchen…`) lädt Updates ausschließlich von GitHub Releases dieses Repositories, prüft vor der Installation die **SHA-256-Prüfsumme**, validiert `CFBundleIdentifier` sowie die macOS-Code-Signatur (`codesign --verify --deep --strict`) und ersetzt das App-Bundle atomar mit Rollback-Schutz.
+Der integrierte Update-Mechanismus (`Nach Updates suchen…`) lädt Updates ausschließlich über HTTPS von vertrauenswürdigen GitHub-Hosts dieses Repositories und prüft vor der Installation **Fail-Closed**:
+1. **Kryptografische Ed25519-Signatur (`release-manifest.json` + `release-manifest.json.sig`):** Prüft das offline signierte Release-Manifest gegen die fest in der App verankerten öffentlichen Ed25519-Schlüssel (`2026-main` / `2026-backup`), bindet Tag, Dateiname, exakte Dateigröße & SHA-256 kryptografisch und blockiert unzulässige Versions-Downgrades.
+2. **SHA-256-Prüfsumme & Bundle-Integrität:** Validiert `.sha256`, exakten App-Namen (`LivePhoto Studio.app`), `CFBundleIdentifier` sowie `codesign --verify --deep --strict` im privaten `0700`-Staging-Ordner und ersetzt das App-Bundle atomar mit Rollback-Schutz.
+
+*(Hinweis zur Migration: Bereits installierte `v2.4.0`-Versionen prüfen noch über SHA-256; ab dem nächsten Release werden sowohl `.sha256` als auch das Ed25519-signierte Manifest ausgeliefert, sodass bestehende Installationen nahtlos auf die signierte Verifikation migrieren.)*
 
 ## Sicherheitslücken melden
 

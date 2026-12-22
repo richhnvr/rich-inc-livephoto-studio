@@ -297,7 +297,7 @@ final class AppUpdateManager: ObservableObject {
             var mountPoint: String? = nil
 
             do {
-                // Fail-closed: require trusted HTTPS GitHub URLs and mandatory SHA-256 asset
+                // Fail-closed: require trusted HTTPS GitHub URLs, SHA-256, AND Ed25519 signed manifest
                 guard AppUpdateParser.isTrustedGitHubURL(dmgAsset.downloadURL) else {
                     throw NSError(domain: "AppUpdateManager", code: -10, userInfo: [
                         NSLocalizedDescriptionKey: "Sicherheitsprüfung fehlgeschlagen: Nicht vertrauenswürdige Download-URL."
@@ -309,6 +309,48 @@ final class AppUpdateManager: ObservableObject {
                         NSLocalizedDescriptionKey: "Sicherheitsprüfung fehlgeschlagen: Release enthält keine verifizierbare SHA-256-Prüfsumme."
                     ])
                 }
+                guard let manifestAsset = release.manifestAsset,
+                      let sigAsset = release.manifestSignatureAsset,
+                      AppUpdateParser.isTrustedGitHubURL(manifestAsset.downloadURL),
+                      AppUpdateParser.isTrustedGitHubURL(sigAsset.downloadURL) else {
+                    throw NSError(domain: "AppUpdateManager", code: -14, userInfo: [
+                        NSLocalizedDescriptionKey: "Sicherheitsprüfung fehlgeschlagen: Release enthält keine kryptografische Ed25519-Signatur."
+                    ])
+                }
+
+                // 0. Pre-flight cryptographic Ed25519 manifest verification & anti-downgrade check BEFORE downloading DMG
+                self.state = .downloading(progress: 0.01, status: "Prüfe kryptografische Release-Signatur…")
+                let metaRedirectDelegate = TrustedGitHubRedirectDelegate()
+                let metaSession = URLSession(configuration: .ephemeral, delegate: metaRedirectDelegate, delegateQueue: nil)
+                defer { metaSession.finishTasksAndInvalidate() }
+
+                var manifestReq = URLRequest(url: manifestAsset.downloadURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+                manifestReq.setValue("LivePhotoStudio/\(self.currentVersion)", forHTTPHeaderField: "User-Agent")
+                let (manifestData, manifestResp) = try await metaSession.data(for: manifestReq)
+                guard let manifestHTTP = manifestResp as? HTTPURLResponse, manifestHTTP.statusCode == 200 else {
+                    throw NSError(domain: "AppUpdateManager", code: -15, userInfo: [
+                        NSLocalizedDescriptionKey: "Signiertes Update-Manifest konnte nicht geladen werden."
+                    ])
+                }
+
+                var sigReq = URLRequest(url: sigAsset.downloadURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+                sigReq.setValue("LivePhotoStudio/\(self.currentVersion)", forHTTPHeaderField: "User-Agent")
+                let (sigData, sigResp) = try await metaSession.data(for: sigReq)
+                guard let sigHTTP = sigResp as? HTTPURLResponse, sigHTTP.statusCode == 200,
+                      let sigText = String(data: sigData, encoding: .utf8) else {
+                    throw NSError(domain: "AppUpdateManager", code: -16, userInfo: [
+                        NSLocalizedDescriptionKey: "Ed25519-Signaturdatei konnte nicht geladen werden."
+                    ])
+                }
+
+                _ = try AppUpdateParser.verifySignedManifest(
+                    manifestData: manifestData,
+                    signatureText: sigText,
+                    expectedTag: release.tagName,
+                    currentVersion: self.currentVersion,
+                    expectedDMGName: dmgAsset.name
+                )
+                try Task.checkCancellation()
 
                 // Private 0700 working directory for download, staging, and update script
                 let privateDir = FileManager.default.temporaryDirectory
@@ -337,15 +379,11 @@ final class AppUpdateManager: ObservableObject {
                 let dmgURL = try await delegate.waitForCompletion(task: dlTask)
                 try Task.checkCancellation()
 
-                // 2. Mandatory SHA-256 verification (fail-closed)
-                self.state = .installing(status: "Verifiziere SHA-256-Prüfsumme…")
+                // 2. Mandatory SHA-256 + Ed25519-bound size & hash verification (fail-closed)
+                self.state = .installing(status: "Verifiziere Ed25519-Manifest & SHA-256…")
                 var shaReq = URLRequest(url: shaAsset.downloadURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
                 shaReq.setValue("LivePhotoStudio/\(self.currentVersion)", forHTTPHeaderField: "User-Agent")
-                let shaRedirectDelegate = TrustedGitHubRedirectDelegate()
-                let shaSession = URLSession(configuration: .ephemeral, delegate: shaRedirectDelegate, delegateQueue: nil)
-                defer { shaSession.finishTasksAndInvalidate() }
-
-                let (shaData, shaResponse) = try await shaSession.data(for: shaReq)
+                let (shaData, shaResponse) = try await metaSession.data(for: shaReq)
                 guard let shaHTTP = shaResponse as? HTTPURLResponse, shaHTTP.statusCode == 200 else {
                     throw NSError(domain: "AppUpdateManager", code: -12, userInfo: [
                         NSLocalizedDescriptionKey: "SHA-256-Prüfsumme konnte nicht von GitHub geladen werden."
@@ -358,8 +396,11 @@ final class AppUpdateManager: ObservableObject {
                     ])
                 }
 
-                let actualHash = try await Task.detached(priority: .userInitiated) {
-                    try Self.sha256Hex(of: dmgURL)
+                let (actualHash, actualSize) = try await Task.detached(priority: .userInitiated) {
+                    let hash = try Self.sha256Hex(of: dmgURL)
+                    let attrs = try FileManager.default.attributesOfItem(atPath: dmgURL.path)
+                    let size = (attrs[.size] as? NSNumber)?.int64Value ?? -1
+                    return (hash, size)
                 }.value
 
                 guard actualHash.caseInsensitiveCompare(expectedHash) == .orderedSame else {
@@ -367,6 +408,17 @@ final class AppUpdateManager: ObservableObject {
                         NSLocalizedDescriptionKey: "Sicherheitsprüfung fehlgeschlagen: SHA-256-Prüfsumme stimmt nicht überein."
                     ])
                 }
+
+                // Final binding check: downloaded DMG hash & exact byte size MUST match the Ed25519-signed manifest
+                _ = try AppUpdateParser.verifySignedManifest(
+                    manifestData: manifestData,
+                    signatureText: sigText,
+                    expectedTag: release.tagName,
+                    currentVersion: self.currentVersion,
+                    expectedDMGName: dmgAsset.name,
+                    actualDMGSHA256: actualHash,
+                    actualDMGSize: actualSize
+                )
 
                 try Task.checkCancellation()
 
